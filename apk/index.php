@@ -13,6 +13,7 @@ if (!ob_get_level()) ob_start();
 const FIREBASE_CONFIG = [
     'databaseURL' => "https://este-14066-default-rtdb.firebaseio.com",
 ];
+const ADMIN_PHONE = '+258855641710'; // Número do Administrador Master
 const API_BASE = 'https://mgeb.lat/player_api.php';
 const API_USER = 'Feljo';
 const API_PASS = '22109f3c5de3aa6c';
@@ -31,6 +32,33 @@ $categories = [
     '21447172' => 'Identidade Escondida'
 ];
 
+/* ===== PROTEÇÃO DE IFRAME (CLICKJACKING) ===== */
+$allowed_domains = ['playmoz.xyz', 'flixmoz.playmoz.xyz'];
+$referer = $_SERVER['HTTP_REFERER'] ?? '';
+$host = $_SERVER['HTTP_HOST'] ?? '';
+$is_allowed = false;
+
+if ($referer) {
+    $referer_host = parse_url($referer, PHP_URL_HOST);
+    foreach ($allowed_domains as $domain) {
+        if ($referer_host === $domain || str_ends_with($referer_host, '.' . $domain)) {
+            $is_allowed = true;
+            break;
+        }
+    }
+}
+
+if (!$is_allowed) {
+    // Redireciona para o domínio principal se não estiver num iframe permitido
+    header('Location: https://playmoz.xyz', true, 302);
+    exit;
+}
+
+// Cabeçalho para permitir o iframe apenas nos domínios permitidos
+header("Content-Security-Policy: frame-ancestors 'self' https://playmoz.xyz https://flixmoz.playmoz.xyz;");
+header("X-Frame-Options: ALLOW-FROM https://playmoz.xyz https://flixmoz.playmoz.xyz"); // Fallback para navegadores antigos
+
+/* ===== CSRF TOKEN ===== */
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
@@ -56,7 +84,7 @@ function cover_url($cover): string {
     return 'https://mgeb.lat/' . ltrim($cover, '/');
 }
 
-/* ===== FIREBASE REQUEST (CORRIGIDO: aceita mixed) ===== */
+/* ===== FIREBASE REQUEST ===== */
 function firebase_request(string $path, string $method = 'GET', $data = null): array {
     $url = rtrim(FIREBASE_CONFIG['databaseURL'], '/') . '/' . ltrim($path, '/') . '.json';
     $ch = @curl_init($url);
@@ -83,6 +111,11 @@ function firebase_request(string $path, string $method = 'GET', $data = null): a
     }
     $decoded = json_decode($body, true);
     return is_array($decoded) ? $decoded : [];
+}
+
+/* ===== FUNÇÃO DE VERIFICAÇÃO DE ADMIN ===== */
+function is_admin(): bool {
+    return !empty($_SESSION['user_phone']) && $_SESSION['user_phone'] === ADMIN_PHONE;
 }
 
 /* ===== LOGOUT ===== */
@@ -178,6 +211,18 @@ if (isset($_POST['action'])) {
         }
         json_out(['success' => true]);
     }
+}
+
+/* ===== ADMIN: Modificar VIP de qualquer usuário ===== */
+if (isset($_POST['action']) && $_POST['action'] === 'admin_set_vip') {
+    if (!is_admin()) json_out(['error' => 'Acesso negado. Apenas admin.'], 403);
+    $target_phone = trim($_POST['target_phone'] ?? '');
+    $days = (int)($_POST['days'] ?? 0);
+    if (!$target_phone || $days <= 0) json_out(['error' => 'Dados inválidos.'], 400);
+    
+    $vip_expires = time() + ($days * 86400);
+    firebase_request('users/' . urlencode($target_phone), 'PATCH', ['vip_expires' => $vip_expires]);
+    json_out(['success' => true, 'vip_expires' => $vip_expires]);
 }
 
 /* ===== PROXY API ===== */
@@ -310,6 +355,8 @@ $user_phone = $_SESSION['user_phone'] ?? '';
 $is_vip = check_vip();
 $user_avatar = '';
 $user_history_ids = [];
+$is_admin_user = is_admin();
+
 if ($is_logged_in) {
     $user = firebase_request('users/' . urlencode($user_phone));
     $user_avatar = $user['avatar'] ?? 'https://api.dicebear.com/7.x/avataaars/svg?seed=' . urlencode($user_name);
@@ -695,6 +742,7 @@ const CSRF_TOKEN = <?=json_encode($csrf_token)?>;
 const USER_PHONE = <?=json_encode($user_phone)?>;
 const USER_HISTORY = <?=json_encode($user_history_ids)?>;
 const IS_VIP = <?=$is_vip ? 'true' : 'false'?>;
+const IS_ADMIN = <?=$is_admin_user ? 'true' : 'false'?>;
 const CATALOG = <?=json_encode(array_map(fn($i) => ['id'=>(string)($i['series_id']??''),'name'=>(string)($i['name']??''),'cover'=>cover_url($i['cover']??''),'genre'=>(string)($i['genre']??''),'category'=>(string)($i['category_id']??'')], $items), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)?>;
 const $ = s => document.querySelector(s);
 function esc(v) { return String(v||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
