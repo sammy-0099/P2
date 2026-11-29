@@ -13,7 +13,7 @@ if (!ob_get_level()) ob_start();
 const FIREBASE_CONFIG = [
     'databaseURL' => "https://este-14066-default-rtdb.firebaseio.com",
 ];
-const ADMIN_PHONE = '+258855641710'; // Número do Administrador Master
+const ADMIN_PHONE = '+258855641710';
 const API_BASE = 'https://mgeb.lat/player_api.php';
 const API_USER = 'Feljo';
 const API_PASS = '22109f3c5de3aa6c';
@@ -32,11 +32,15 @@ $categories = [
     '21447172' => 'Identidade Escondida'
 ];
 
-/* ===== PROTEÇÃO DE IFRAME (CLICKJACKING) ===== */
-$allowed_domains = ['playmoz.xyz', 'flixmoz.playmoz.xyz'];
+/* ===== PROTEÇÃO DE DOMÍNIO (PHP) ===== */
+$allowed_domains = ['playmoz.xyz', 'flixmoz.playmoz.xyz', 'embed.playmoz.xyz', 'localhost'];
 $referer = $_SERVER['HTTP_REFERER'] ?? '';
 $host = $_SERVER['HTTP_HOST'] ?? '';
 $is_allowed = false;
+
+if (!$referer && (strpos($host, 'localhost') !== false || strpos($host, '127.0.0.1') !== false)) {
+    $is_allowed = true;
+}
 
 if ($referer) {
     $referer_host = parse_url($referer, PHP_URL_HOST);
@@ -49,14 +53,9 @@ if ($referer) {
 }
 
 if (!$is_allowed) {
-    // Redireciona para o domínio principal se não estiver num iframe permitido
     header('Location: https://playmoz.xyz', true, 302);
     exit;
 }
-
-// Cabeçalho para permitir o iframe apenas nos domínios permitidos
-header("Content-Security-Policy: frame-ancestors 'self' https://playmoz.xyz https://flixmoz.playmoz.xyz;");
-header("X-Frame-Options: ALLOW-FROM https://playmoz.xyz https://flixmoz.playmoz.xyz"); // Fallback para navegadores antigos
 
 /* ===== CSRF TOKEN ===== */
 if (empty($_SESSION['csrf_token'])) {
@@ -113,7 +112,6 @@ function firebase_request(string $path, string $method = 'GET', $data = null): a
     return is_array($decoded) ? $decoded : [];
 }
 
-/* ===== FUNÇÃO DE VERIFICAÇÃO DE ADMIN ===== */
 function is_admin(): bool {
     return !empty($_SESSION['user_phone']) && $_SESSION['user_phone'] === ADMIN_PHONE;
 }
@@ -211,18 +209,16 @@ if (isset($_POST['action'])) {
         }
         json_out(['success' => true]);
     }
-}
-
-/* ===== ADMIN: Modificar VIP de qualquer usuário ===== */
-if (isset($_POST['action']) && $_POST['action'] === 'admin_set_vip') {
-    if (!is_admin()) json_out(['error' => 'Acesso negado. Apenas admin.'], 403);
-    $target_phone = trim($_POST['target_phone'] ?? '');
-    $days = (int)($_POST['days'] ?? 0);
-    if (!$target_phone || $days <= 0) json_out(['error' => 'Dados inválidos.'], 400);
     
-    $vip_expires = time() + ($days * 86400);
-    firebase_request('users/' . urlencode($target_phone), 'PATCH', ['vip_expires' => $vip_expires]);
-    json_out(['success' => true, 'vip_expires' => $vip_expires]);
+    if ($action === 'admin_set_vip') {
+        if (!is_admin()) json_out(['error' => 'Acesso negado. Apenas admin.'], 403);
+        $target_phone = trim($_POST['target_phone'] ?? '');
+        $days = (int)($_POST['days'] ?? 0);
+        if (!$target_phone || $days <= 0) json_out(['error' => 'Dados inválidos.'], 400);
+        $vip_expires = time() + ($days * 86400);
+        firebase_request('users/' . urlencode($target_phone), 'PATCH', ['vip_expires' => $vip_expires]);
+        json_out(['success' => true, 'vip_expires' => $vip_expires]);
+    }
 }
 
 /* ===== PROXY API ===== */
@@ -522,6 +518,30 @@ main{padding:14px 15px 24px}
 .toast{position:fixed;z-index:120;left:50%;bottom:24px;transform:translateX(-50%);background:#252833;border:1px solid var(--line);border-radius:12px;padding:10px 14px;font-size:12px;display:none;max-width:90%;text-align:center;color:white}
 @media(min-width:520px){main{padding-left:20px;padding-right:20px}.reel-rail .reel-card{flex-basis:126px}.hero-carousel{height:250px}}
 </style>
+<script>
+// PROTEÇÃO DE IFRAME EM JAVASCRIPT
+(function() {
+    var allowed = ['playmoz.xyz', 'flixmoz.playmoz.xyz', 'embed.playmoz.xyz', 'localhost'];
+    var ref = document.referrer;
+    if (!ref && window.self !== window.top) {
+        // Se está num iframe mas sem referrer, bloqueia
+        try { window.top.location.href = 'https://playmoz.xyz'; } catch(e) {}
+        return;
+    }
+    if (ref) {
+        try {
+            var refHost = new URL(ref).hostname;
+            var ok = false;
+            for (var i = 0; i < allowed.length; i++) {
+                if (refHost === allowed[i] || refHost.endsWith('.' + allowed[i])) { ok = true; break; }
+            }
+            if (!ok && window.self !== window.top) {
+                window.top.location.href = 'https://playmoz.xyz';
+            }
+        } catch(e) {}
+    }
+})();
+</script>
 </head>
 <body>
 
