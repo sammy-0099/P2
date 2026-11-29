@@ -32,31 +32,6 @@ $categories = [
     '21447172' => 'Identidade Escondida'
 ];
 
-/* ===== PROTEÇÃO DE DOMÍNIO (PHP) ===== */
-$allowed_domains = ['playmoz.xyz', 'flixmoz.playmoz.xyz', 'embed.playmoz.xyz', 'localhost'];
-$referer = $_SERVER['HTTP_REFERER'] ?? '';
-$host = $_SERVER['HTTP_HOST'] ?? '';
-$is_allowed = false;
-
-if (!$referer && (strpos($host, 'localhost') !== false || strpos($host, '127.0.0.1') !== false)) {
-    $is_allowed = true;
-}
-
-if ($referer) {
-    $referer_host = parse_url($referer, PHP_URL_HOST);
-    foreach ($allowed_domains as $domain) {
-        if ($referer_host === $domain || str_ends_with($referer_host, '.' . $domain)) {
-            $is_allowed = true;
-            break;
-        }
-    }
-}
-
-if (!$is_allowed) {
-    header('Location: https://playmoz.xyz', true, 302);
-    exit;
-}
-
 /* ===== CSRF TOKEN ===== */
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
@@ -402,6 +377,16 @@ $carouselItems = array_slice($carouselItems, 0, 5);
 <meta name="robots" content="noindex, nofollow, noarchive">
 <title>Short Play</title>
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
+<script>
+// ===== PROTEÇÃO: SÓ CARREGA DENTRO DE IFRAME =====
+(function() {
+    // Se a janela atual for a janela top (ou seja, NÃO está dentro de um iframe),
+    // redireciona para playmoz.xyz
+    if (window.self === window.top) {
+        window.location.href = 'https://playmoz.xyz';
+    }
+})();
+</script>
 <style>
 :root{color-scheme:dark;--bg:#07080c;--line:rgba(255,255,255,.09);--muted:#9b9eaa;--blue:#2452f0;--white:#f7f8fc;--gold:#ffb800;--purple:#6a3cff}
 *{box-sizing:border-box}html,body{margin:0;padding:0;background:var(--bg);color:var(--white);font:14px/1.45 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100dvh}body{background:radial-gradient(ellipse at 50% -18%,#1b2440 0,transparent 45%),var(--bg)}button,input,select{font:inherit}button{color:inherit;border:0;cursor:pointer}a{color:inherit;text-decoration:none}
@@ -518,30 +503,6 @@ main{padding:14px 15px 24px}
 .toast{position:fixed;z-index:120;left:50%;bottom:24px;transform:translateX(-50%);background:#252833;border:1px solid var(--line);border-radius:12px;padding:10px 14px;font-size:12px;display:none;max-width:90%;text-align:center;color:white}
 @media(min-width:520px){main{padding-left:20px;padding-right:20px}.reel-rail .reel-card{flex-basis:126px}.hero-carousel{height:250px}}
 </style>
-<script>
-// PROTEÇÃO DE IFRAME EM JAVASCRIPT
-(function() {
-    var allowed = ['playmoz.xyz', 'flixmoz.playmoz.xyz', 'embed.playmoz.xyz', 'localhost'];
-    var ref = document.referrer;
-    if (!ref && window.self !== window.top) {
-        // Se está num iframe mas sem referrer, bloqueia
-        try { window.top.location.href = 'https://playmoz.xyz'; } catch(e) {}
-        return;
-    }
-    if (ref) {
-        try {
-            var refHost = new URL(ref).hostname;
-            var ok = false;
-            for (var i = 0; i < allowed.length; i++) {
-                if (refHost === allowed[i] || refHost.endsWith('.' + allowed[i])) { ok = true; break; }
-            }
-            if (!ok && window.self !== window.top) {
-                window.top.location.href = 'https://playmoz.xyz';
-            }
-        } catch(e) {}
-    }
-})();
-</script>
 </head>
 <body>
 
