@@ -4,7 +4,7 @@ declare(strict_types=1);
 /* ===== PROTEÇÃO ANTI-IFRAME (feita no PHP, não no HTML) ===== */
 // Bloqueia acesso direto — só carrega dentro de iframe
 $referer = $_SERVER['HTTP_REFERER'] ?? '';
-$allowed_hosts = ['playmoz.xyz', 'www.playmoz.xyz'];
+$allowed_hosts = ['playmoz.xyz','golplay.site', 'www.playmoz.xyz'];
 $is_from_allowed = false;
 foreach ($allowed_hosts as $h) {
     if (stripos($referer, $h) !== false) { $is_from_allowed = true; break; }
