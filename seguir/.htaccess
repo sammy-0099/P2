@@ -1,0 +1,4 @@
+Options -Indexes
+<FilesMatch "^(lib\.php|database\.json)$">
+  Require all denied
+</FilesMatch>
