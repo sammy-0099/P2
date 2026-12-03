@@ -1,6 +1,9 @@
 <?php
-/** PlayMoz: Player de Filmes (a.json) - JW Player + HLS.js Engine + HLS Variant Detection */
-define('JSON_FILE_VOD', dirname(__DIR__) . '/a.json');
+/** PlayMoz: Player de Séries (s.json + API em tempo real) - JW Player + HLS.js Engine */
+define('JSON_FILE_SERIES', dirname(__DIR__) . '/s.json');
+define('XTREAM_BASE', 'http://mgeb.casa');
+define('XTREAM_USER', 'Feljo');
+define('XTREAM_PASS', '22109f3c5de3aa6c');
 define('STREAM_DIR', sys_get_temp_dir() . '/pm_streams');
 define('STREAM_TTL', 3600);
 
@@ -16,42 +19,84 @@ function pm_carregar_catalogo(string $file): array {
     return $cache[$file] = $data;
 }
 
-function pm_buscar_filme(string $termo): ?array {
-    if ($termo === '') return null;
-    foreach (pm_carregar_catalogo(JSON_FILE_VOD) as $f) {
-        $tmdb = isset($f['tmdb_id']) ? (string)$f['tmdb_id'] : '';
-        $stream = isset($f['stream_id']) ? (string)$f['stream_id'] : '';
-        if ($tmdb === $termo || $stream === $termo) return $f;
+function pm_obter_episodios_da_serie(int $series_id): array {
+    $cache_dir = STREAM_DIR . '/series';
+    if (!is_dir($cache_dir)) @mkdir($cache_dir, 0700, true);
+    $cache_file = $cache_dir . '/' . $series_id . '.json';
+
+    if (is_file($cache_file) && filemtime($cache_file) > time() - 86400) {
+        $data = json_decode((string)@file_get_contents($cache_file), true);
+        if (is_array($data) && isset($data['episodes'])) return $data['episodes'];
+    }
+
+    $url = XTREAM_BASE . '/player_api.php?username=' . urlencode(XTREAM_USER) . '&password=' . urlencode(XTREAM_PASS) . '&action=get_series_info&series_id=' . $series_id;
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_TIMEOUT => 15,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    ]);
+    $raw = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($httpCode == 200 && $raw) {
+        $data = json_decode($raw, true);
+        if (is_array($data) && !empty($data['episodes'])) {
+            @file_put_contents($cache_file, $raw, LOCK_EX);
+            return $data['episodes'];
+        }
+    }
+    return [];
+}
+
+function pm_buscar_episodio(string $tmdb_id, int $season, int $episode): ?array {
+    foreach (pm_carregar_catalogo(JSON_FILE_SERIES) as $s) {
+        if ((isset($s['tmdb_id']) && (string)$s['tmdb_id'] === $tmdb_id) ||
+            (isset($s['series_id']) && (string)$s['series_id'] === $tmdb_id)) {
+
+            $eps = [];
+            if (!empty($s['episodes_data'])) {
+                $eps = $s['episodes_data'][(string)$season] ?? [];
+            }
+
+            if (empty($eps) && !empty($s['series_id'])) {
+                $eps_api = pm_obter_episodios_da_serie((int)$s['series_id']);
+                $eps = $eps_api[(string)$season] ?? [];
+            }
+
+            foreach ($eps as $ep) {
+                if ((int)($ep['episode_num'] ?? 0) === $episode) return $ep;
+            }
+        }
     }
     return null;
 }
 
 function pm_fontes(array $media): array {
     if (!empty($media['sources']) && is_array($media['sources'])) return $media['sources'];
-    if (!empty($media['direct_source'])) {
-        return [[
-            'source_id' => 1,
-            'name' => 'Servidor 1',
-            'format' => $media['container_extension'] ?? 'mp4',
-            'url' => $media['direct_source'],
-        ]];
-    }
+    if (!empty($media['direct_source'])) return [[
+        'source_id' => 1,
+        'name'      => 'Servidor 1',
+        'format'    => $media['container_extension'] ?? 'mp4',
+        'url'       => $media['direct_source'],
+    ]];
     return [];
 }
 
 /* ============ TOKEN STORE ============ */
 function pm_store_init() { if (!is_dir(STREAM_DIR)) @mkdir(STREAM_DIR, 0700, true); }
-
 function pm_store_put(string $token, array $data): bool {
     pm_store_init();
     $data['expires'] = time() + STREAM_TTL;
     $file = STREAM_DIR . '/' . preg_replace('/[^a-f0-9]/', '', $token) . '.json';
-    $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
+    $tmp  = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
     if (@file_put_contents($tmp, json_encode($data), LOCK_EX) === false) return false;
     @chmod($tmp, 0600);
     return @rename($tmp, $file);
 }
-
 function pm_store_get(string $token): ?array {
     if (!preg_match('/^[a-f0-9]{32}$/', $token)) return null;
     $file = STREAM_DIR . '/' . $token . '.json';
@@ -233,92 +278,6 @@ function pm_url_absolute(string $base, string $path): string {
     return "$scheme://$auth$host$port$dir$path";
 }
 
-/* ============ PROXY STREAM (mantido apenas para MP4 / fallback) ============ */
-if (isset($_GET['stream'])) {
-    $token = (string)$_GET['stream'];
-    $entry = pm_store_get($token);
-    if (!is_array($entry)) { http_response_code(404); exit('Fonte indisponível'); }
-    $url = $entry['url'] ?? '';
-    if (!function_exists('curl_init') || !preg_match('~^https?://~i', $url)) { http_response_code(502); exit; }
-
-    $range = $_SERVER['HTTP_RANGE'] ?? '';
-    if ($range !== '' && !preg_match('/^bytes=\d*-\d*$/', $range)) { http_response_code(416); exit; }
-
-    $origin = $entry['origin'] ?? '';
-    $referer = $entry['referer'] ?? '';
-
-    $headCh = curl_init($url);
-    curl_setopt_array($headCh, [
-        CURLOPT_NOBODY => true, CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 5,
-        CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 8,
-        CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        CURLOPT_SSL_VERIFYPEER => false, CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => array_filter([
-            $origin ? 'Origin: ' . $origin : null,
-            $referer ? 'Referer: ' . $referer : null,
-        ]),
-    ]);
-    curl_exec($headCh);
-    $remoteCtype = (string)curl_getinfo($headCh, CURLINFO_CONTENT_TYPE);
-    $remoteLen = (int)curl_getinfo($headCh, CURLINFO_CONTENT_LENGTH_DOWNLOAD);
-    curl_close($headCh);
-
-    if (stripos($remoteCtype, 'video/') === 0) $ctype = $remoteCtype;
-    elseif (stripos($remoteCtype, 'mpegurl') !== false || stripos($remoteCtype, 'm3u8') !== false) $ctype = 'application/vnd.apple.mpegurl';
-    elseif (stripos($remoteCtype, 'dash') !== false) $ctype = 'application/dash+xml';
-    else $ctype = 'video/mp4';
-
-    if (isset($_GET['download'])) header('Content-Disposition: attachment; filename="PlayMoz-filme.mp4"');
-    if ($range === '') {
-        header('Content-Type: ' . $ctype);
-        header('Accept-Ranges: bytes');
-        if ($remoteLen > 0) header('Content-Length: ' . $remoteLen);
-    }
-    header('Cache-Control: private, no-store');
-    header('X-Content-Type-Options: nosniff');
-    header('Access-Control-Allow-Origin: *');
-    header('Access-Control-Allow-Headers: Range');
-    header('Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges');
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 5, CURLOPT_CONNECTTIMEOUT => 8, CURLOPT_TIMEOUT => 0, CURLOPT_RETURNTRANSFER => false,
-        CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        CURLOPT_SSL_VERIFYPEER => false, CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => array_filter([
-            'Accept: video/mp4,video/*;q=0.9,application/vnd.apple.mpegurl,*/*;q=0.8',
-            'Accept-Encoding: identity',
-            $range ? 'Range: ' . $range : null,
-            $origin ? 'Origin: ' . $origin : null,
-            $referer ? 'Referer: ' . $referer : null,
-        ]),
-        CURLOPT_HEADERFUNCTION => function($ch, $line) {
-            $trim = trim($line);
-            if (preg_match('~^HTTP/\S+\s+(\d+)~i', $trim, $m)) {
-                $status = (int)$m[1];
-                if (in_array($status, [200,206,416], true)) http_response_code($status);
-                else http_response_code(502);
-            } elseif (preg_match('/^(content-type|content-length|content-range|accept-ranges):/i', $trim)) {
-                if (stripos($trim, 'content-type:') === 0) return strlen($line);
-                header($trim, true);
-            }
-            return strlen($line);
-        },
-        CURLOPT_WRITEFUNCTION => function($ch, $chunk) {
-            $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            if (!in_array($status, [200,206], true)) return 0;
-            echo $chunk;
-            if (function_exists('flush')) flush();
-            return strlen($chunk);
-        }
-    ]);
-    curl_exec($ch);
-    if (curl_errno($ch)) error_log('PlayMoz stream: ' . curl_error($ch));
-    curl_close($ch);
-    exit;
-}
-
 /* ============ PLAYER EMBUTIDO (JW Player + HLS.js INJETADO) ============ */
 if (isset($_GET['embed'])) {
 
@@ -344,8 +303,6 @@ if (isset($_GET['embed'])) {
     $mediaType = pm_detect_media_type($url);
 
     // ==== DETECÇÃO DE VARIANTE HLS ====
-    // Para HLS, escolhemos a melhor variante (a URL já vem com o domínio real
-    // tipo embed.playmoz.xyz/...ts?hdntl=...).
     $detectedVariantUrl = '';
     $detectedVariantLabel = '';
 
@@ -365,11 +322,8 @@ if (isset($_GET['embed'])) {
         }
     }
 
-    // URL final usada no player: sempre a URL detectada (ou original se não for HLS).
-    // NÃO usamos proxy para HLS — o browser pede diretamente ao domínio real.
+    // Player e download usam o MESMO link capturado (sem proxy).
     $playUrl = $detectedVariantUrl !== '' ? $detectedVariantUrl : $url;
-
-    // Download: mesmo link capturado (sem proxy).
     $downloadUrl = $playUrl;
 
     $urlJs = json_encode($playUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
@@ -410,7 +364,7 @@ if (isset($_GET['embed'])) {
  .down-list li a { color:#fff; text-decoration:none; font-family:"Open-Sans", sans-serif; font-size:18px; width:100% }
  .jw-icon.jw-icon-inline.jw-button-color.jw-reset.jw-icon-rewind { display:none; }
 
- /* Overlay de "A verificar a fonte" (evita tela branca) */
+ /* Overlay "A verificar a fonte" (evita tela branca) */
  #pm-loading{
    position:fixed;inset:0;background:#000;display:flex;
    align-items:center;justify-content:center;z-index:25;
@@ -428,7 +382,7 @@ if (isset($_GET['embed'])) {
  #pm-loading p{ margin:0;font-size:13px;color:#9aa1b0;line-height:1.5;max-width:280px; }
  @keyframes pmSpin{to{transform:rotate(360deg)}}
 
- /* Overlay elegante para erro de reprodução (caso ocorra) */
+ /* Overlay elegante para erro de reprodução */
  #pm-err{
    position:fixed;inset:0;background:#000;display:none;
    align-items:center;justify-content:center;z-index:20;
@@ -654,9 +608,77 @@ var PM_ORIGINAL_URL = <?= $originalUrlJs ?>;
     exit;
 }
 
+/* ============ PROXY STREAM (fallback MP4 apenas) ============ */
+if (isset($_GET['stream'])) {
+    $token = (string)$_GET['stream'];
+    $entry = pm_store_get($token);
+    if (!is_array($entry)) { http_response_code(404); exit('Fonte indisponível'); }
+    $url = $entry['url'];
+    if (!function_exists('curl_init') || !preg_match('~^https?://~i', $url)) { http_response_code(502); exit; }
+    $range = $_SERVER['HTTP_RANGE'] ?? '';
+    if ($range !== '' && !preg_match('/^bytes=\d*-\d*$/', $range)) { http_response_code(416); exit; }
+
+    $headCh = curl_init($url);
+    curl_setopt_array($headCh, [CURLOPT_NOBODY => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 3, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 8, CURLOPT_USERAGENT => 'Mozilla/5.0', CURLOPT_SSL_VERIFYPEER => true]);
+    curl_exec($headCh);
+    $remoteCtype = (string)curl_getinfo($headCh, CURLINFO_CONTENT_TYPE);
+    $remoteLen   = (int)curl_getinfo($headCh, CURLINFO_CONTENT_LENGTH_DOWNLOAD);
+    curl_close($headCh);
+
+    if (stripos($remoteCtype, 'video/') === 0) $ctype = $remoteCtype;
+    elseif (stripos($remoteCtype, 'mpegurl') !== false || stripos($remoteCtype, 'm3u8') !== false) $ctype = 'application/vnd.apple.mpegurl';
+    else $ctype = 'video/mp4';
+
+    if (isset($_GET['download'])) header('Content-Disposition: attachment; filename="PlayMoz-serie.mp4"');
+    if ($range === '') {
+        header('Content-Type: ' . $ctype);
+        header('Accept-Ranges: bytes');
+        if ($remoteLen > 0) header('Content-Length: ' . $remoteLen);
+    }
+    header('Cache-Control: private, no-store');
+    header('X-Content-Type-Options: nosniff');
+    header('Access-Control-Allow-Origin: *');
+
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 3, CURLOPT_CONNECTTIMEOUT => 8, CURLOPT_TIMEOUT => 0, CURLOPT_RETURNTRANSFER => false, CURLOPT_USERAGENT => 'Mozilla/5.0', CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_HTTPHEADER => array_merge(['Accept: video/mp4,video/*;q=0.9,*/*;q=0.8', 'Accept-Encoding: identity'], $range ? ['Range: '.$range] : []),
+        CURLOPT_HEADERFUNCTION => function($ch, $line) {
+            $trim = trim($line);
+            if (preg_match('~^HTTP/\S+\s+(\d+)~i', $trim, $m)) {
+                $status = (int)$m[1];
+                if (in_array($status, [200,206,416], true)) http_response_code($status);
+                else http_response_code(502);
+            } elseif (preg_match('/^(content-type|content-length|content-range|accept-ranges):/i', $trim)) {
+                if (stripos($trim, 'content-type:') === 0) return strlen($line);
+                header($trim, true);
+            }
+            return strlen($line);
+        },
+        CURLOPT_WRITEFUNCTION => function($ch, $chunk) {
+            $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            if (!in_array($status,[200,206],true)) return 0;
+            echo $chunk;
+            if (function_exists('flush')) flush();
+            return strlen($chunk);
+        }
+    ]);
+    curl_exec($ch);
+    if (curl_errno($ch)) error_log('PlayMoz stream: '.curl_error($ch));
+    curl_close($ch);
+    exit;
+}
+
 /* ============ SELETOR DE FONTES ============ */
-$id = $_GET['id'] ?? null;
-if (!$id && preg_match('~/([0-9]+)(?:/)?$~', parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH) ?? '', $m)) $id = $m[1];
+$path = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH) ?: '';
+$parts = array_values(array_filter(explode('/', trim($path, '/')), 'strlen'));
+$offset = (isset($parts[0]) && in_array(strtolower($parts[0]), ['serie','series','tv'], true)) ? 1 : 0;
+$pathValid = isset($parts[$offset], $parts[$offset+1], $parts[$offset+2])
+    && count($parts) === $offset + 3
+    && ctype_digit($parts[$offset]) && ctype_digit($parts[$offset+1]) && ctype_digit($parts[$offset+2]);
+$id = $pathValid ? $parts[$offset] : ($_GET['id'] ?? null);
+$season = filter_var($pathValid ? $parts[$offset+1] : ($_GET['season'] ?? $_GET['t'] ?? null), FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
+$episode = filter_var($pathValid ? $parts[$offset+2] : ($_GET['episode'] ?? $_GET['e'] ?? null), FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
 
 $media = null;
 $erroBusca = '';
@@ -667,40 +689,41 @@ $pmBackdrop = '';
 
 if ($id !== null && $id !== '') {
     try {
-        $media = pm_buscar_filme((string)$id);
+        if (!$season || !$episode) throw new RuntimeException('Temporada e episódio são obrigatórios.');
+        $media = pm_buscar_episodio((string)$id, $season, $episode);
+
         if ($media) {
             $listaFontes = pm_fontes($media);
             foreach ($listaFontes as $i => $src) {
-                if (empty($src['url'])) continue;
                 $token = bin2hex(random_bytes(16));
                 pm_store_put($token, [
-                    'url' => $src['url'],
-                    'label' => 'Servidor ' . ($i + 1),
-                    'poster' => $media['stream_icon'] ?? '',
+                    'url'    => $src['url'],
+                    'label'  => 'Servidor ' . ($i + 1),
+                    'poster' => $media['stream_icon'] ?? ($media['info']['movie_image'] ?? ''),
                     'origin' => 'https://mgeb.casa',
                     'referer' => 'https://mgeb.casa/',
                 ]);
                 $self = strtok($_SERVER['REQUEST_URI'] ?? '/', '?');
                 $fontesJson[] = [
-                    'name' => 'Servidor ' . ($i + 1),
+                    'name'  => 'Servidor ' . ($i + 1),
                     'embed' => $self . '?embed=' . $token,
                 ];
             }
-            $pmBackdrop = $media['stream_icon'] ?? '';
-            $pmDisplayTitle = (string)($media['name'] ?? '');
-            if (!empty($media['year'])) $pmDisplayTitle .= ' · ' . $media['year'];
+            $pmBackdrop = $media['stream_icon'] ?? ($media['info']['movie_image'] ?? '');
+            $pmDisplayTitle = 'S' . str_pad((string)$season, 2, '0', STR_PAD_LEFT) . 'E' . str_pad((string)$episode, 2, '0', STR_PAD_LEFT);
+            if (!empty($media['title'])) $pmDisplayTitle .= ' · ' . $media['title'];
         } else {
-            $erroBusca = 'Conteúdo indisponível. Verifica o ID e tenta novamente.';
+            $erroBusca = 'Episódio indisponível no catálogo.';
         }
     } catch (Throwable $e) {
         $erroBusca = $e->getMessage();
     }
 }
 
-$pmBackdropJson = json_encode($pmBackdrop, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
-$pmDisplayTitleJson = json_encode($pmDisplayTitle, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
-$fontesJsonEncoded = json_encode($fontesJson, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-$erroBuscaJson = json_encode($erroBusca, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
+$pmBackdropJson     = json_encode($pmBackdrop, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_SLASHES);
+$pmDisplayTitleJson = json_encode($pmDisplayTitle, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);
+$fontesJsonEncoded  = json_encode($fontesJson, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE);
+$erroBuscaJson      = json_encode($erroBusca, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);
 ?>
 <!doctype html>
 <html lang="pt-BR">
@@ -740,10 +763,27 @@ html, body {
     -moz-osx-font-smoothing: grayscale;
 }
 
-#pm-player-stage { position: fixed; inset: 0; display: none; background: #000; z-index: 9000; }
+/* ============ PLAYER STAGE ============ */
+#pm-player-stage {
+    position: fixed; inset: 0;
+    display: none; background: #000;
+    z-index: 9000;
+}
 #pm-player-stage.on { display: block; }
-#pm-frame { width: 100%; height: 100%; border: 0; display: block; background: #000; }
 
+#pm-frame {
+    width: 100%; height: 100%;
+    border: 0; display: block; background: #000;
+}
+
+#pm-player-stage:fullscreen,
+#pm-player-stage:-webkit-full-screen,
+#pm-player-stage:-moz-full-screen,
+#pm-player-stage:-ms-fullscreen {
+    width: 100vw !important; height: 100vh !important;
+}
+
+/* ============ TELA INICIAL ============ */
 #pm-screen {
     position: fixed; inset: 0;
     z-index: 10000;
@@ -755,8 +795,12 @@ html, body {
         var(--bg);
     transition: opacity .35s ease, visibility .35s ease;
 }
-#pm-screen.off { opacity: 0; visibility: hidden; pointer-events: none; }
 
+#pm-screen.off {
+    opacity: 0; visibility: hidden; pointer-events: none;
+}
+
+/* ============ CARD INICIAL ============ */
 .pm-start-card {
     width: 100%; max-width: 360px;
     background: linear-gradient(160deg,var(--panel-1),var(--panel-2));
@@ -767,13 +811,18 @@ html, body {
     display: flex; flex-direction: column;
     animation: pmIn .4s cubic-bezier(.2,.9,.3,1.15);
 }
-@keyframes pmIn { from { opacity: 0; transform: translateY(12px) scale(.97); } to { opacity: 1; transform: none; } }
+
+@keyframes pmIn {
+    from { opacity: 0; transform: translateY(12px) scale(.97); }
+    to { opacity: 1; transform: none; }
+}
 
 .pm-start-head {
     padding: 18px 20px 14px;
     display: flex; align-items: center; gap: 12px;
     border-bottom: 1px solid rgba(255,255,255,.06);
 }
+
 .pm-start-logo {
     flex: 0 0 40px; width: 40px; height: 40px;
     display: grid; place-items: center;
@@ -781,106 +830,191 @@ html, body {
     background: linear-gradient(145deg,rgba(255,0,0,.22),rgba(255,0,0,.06));
     border: 1px solid rgba(255,0,0,.35); color: #ff4d4d;
 }
+
 .pm-start-logo svg { width: 20px; height: 20px; }
+
 .pm-start-head-text small {
-    display: block; font-size: 9.5px; letter-spacing: .15em;
-    font-weight: 800; color: #ff5c5c; text-transform: uppercase; margin-bottom: 2px;
+    display: block;
+    font-size: 9.5px;
+    letter-spacing: .15em;
+    font-weight: 800;
+    color: #ff5c5c;
+    text-transform: uppercase;
+    margin-bottom: 2px;
 }
-.pm-start-head-text h1 { margin: 0; font-size: 14.5px; font-weight: 800; line-height: 1.2; letter-spacing: -.01em; overflow-wrap: anywhere; }
+
+.pm-start-head-text h1 {
+    margin: 0; font-size: 14.5px; font-weight: 800;
+    line-height: 1.2; letter-spacing: -.01em;
+    overflow-wrap: anywhere;
+}
 
 .pm-start-body {
-    padding: 20px 20px 18px; overflow-y: auto;
+    padding: 20px 20px 18px;
+    overflow-y: auto;
     display: flex; flex-direction: column; align-items: center;
     text-align: center; min-height: 130px;
 }
+
 .pm-start-body h2 { margin: 0 0 6px; font-size: 14px; font-weight: 700; }
-.pm-start-body p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; max-width: 260px; font-weight: 500; }
+.pm-start-body p {
+    margin: 0; color: var(--muted); font-size: 12px;
+    line-height: 1.55; max-width: 260px; font-weight: 500;
+}
 
 .pm-spin {
-    width: 44px; height: 44px; border-radius: 50%;
-    border: 3px solid rgba(255,255,255,.08); border-top-color: var(--red);
-    animation: spin .8s linear infinite; margin: 0 auto 14px; position: relative;
+    width: 44px; height: 44px;
+    border-radius: 50%;
+    border: 3px solid rgba(255,255,255,.08);
+    border-top-color: var(--red);
+    animation: spin .8s linear infinite;
+    margin: 0 auto 14px;
+    position: relative;
 }
+
 .pm-spin::after {
-    content: ""; position: absolute; inset: 5px; border-radius: 50%;
-    border: 3px solid transparent; border-top-color: rgba(255,255,255,.22);
+    content: ""; position: absolute; inset: 5px;
+    border-radius: 50%;
+    border: 3px solid transparent;
+    border-top-color: rgba(255,255,255,.22);
     animation: spin 1.4s linear infinite reverse;
 }
+
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .pm-start-foot {
     padding: 10px 18px 13px;
     border-top: 1px solid rgba(255,255,255,.06);
-    text-align: center; color: #7d8494; font-size: 10px;
-    font-weight: 500; letter-spacing: .01em;
+    text-align: center;
+    color: #7d8494;
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: .01em;
 }
+
 .pm-start-foot:empty { display: none; border: 0; padding: 0; }
 
 .pm-alert {
-    width: 54px; height: 54px; border-radius: 50%;
+    width: 54px; height: 54px;
+    border-radius: 50%;
     display: grid; place-items: center;
-    background: rgba(255,0,0,.12); border: 1px solid rgba(255,0,0,.35);
-    color: #ff4d4d; margin: 0 auto 14px;
+    background: rgba(255,0,0,.12);
+    border: 1px solid rgba(255,0,0,.35);
+    color: #ff4d4d;
+    margin: 0 auto 14px;
     animation: popIn .5s cubic-bezier(.2,.9,.3,1.5);
 }
-.pm-alert svg { width: 26px; height: 26px; }
-@keyframes popIn { from { transform: scale(.4); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 
-.pm-servers-list { display: flex; flex-direction: column; gap: 8px; width: 100%; margin-top: 4px; }
+.pm-alert svg { width: 26px; height: 26px; }
+
+@keyframes popIn {
+    from { transform: scale(.4); opacity: 0; }
+    to { transform: scale(1); opacity: 1; }
+}
+
+/* ============ SERVIDORES ============ */
+.pm-servers-list {
+    display: flex; flex-direction: column;
+    gap: 8px; width: 100%; margin-top: 4px;
+}
+
 .pm-server-btn {
     display: flex; align-items: center; gap: 11px;
-    width: 100%; padding: 11px 13px; border-radius: 12px;
+    width: 100%; padding: 11px 13px;
+    border-radius: 12px;
     background: linear-gradient(145deg,#202430,#161922);
-    border: 1px solid #333846; color: #fff; text-align: left;
-    cursor: pointer; transition: transform .15s, border-color .2s, background .2s, box-shadow .2s;
-    min-width: 0; font-family: 'Inter', inherit; font-size: inherit;
+    border: 1px solid #333846;
+    color: #fff; text-align: left;
+    cursor: pointer;
+    transition: transform .15s, border-color .2s, background .2s, box-shadow .2s;
+    min-width: 0;
+    font-family: 'Inter', inherit; font-size: inherit;
 }
-.pm-server-btn:hover, .pm-server-btn:focus-visible {
-    border-color: var(--red-soft); background: linear-gradient(145deg,#2a1e22,#1c1518);
-    box-shadow: 0 8px 24px rgba(255,0,0,.15); outline: none;
+
+.pm-server-btn:hover,
+.pm-server-btn:focus-visible {
+    border-color: var(--red-soft);
+    background: linear-gradient(145deg,#2a1e22,#1c1518);
+    box-shadow: 0 8px 24px rgba(255,0,0,.15);
+    outline: none;
 }
+
 .pm-server-btn:active { transform: scale(.98); }
-.pm-server-btn.primary { border-color: rgba(255,0,0,.5); background: linear-gradient(145deg,#2c1a1c,#1a1012); }
+
+.pm-server-btn.primary {
+    border-color: rgba(255,0,0,.5);
+    background: linear-gradient(145deg,#2c1a1c,#1a1012);
+}
+
 .pm-server-btn-icon {
     flex: 0 0 36px; width: 36px; height: 36px;
-    display: grid; place-items: center; border-radius: 10px;
+    display: grid; place-items: center;
+    border-radius: 10px;
     background: linear-gradient(145deg,rgba(255,0,0,.22),rgba(255,0,0,.05));
-    border: 1px solid rgba(255,0,0,.3); color: #ff4d4d;
+    border: 1px solid rgba(255,0,0,.3);
+    color: #ff4d4d;
 }
+
 .pm-server-btn-icon svg { width: 16px; height: 16px; }
 .pm-server-btn-info { flex: 1; min-width: 0; overflow: hidden; }
+
 .pm-server-btn-info strong {
-    display: block; font-size: 12.5px; font-weight: 700;
-    letter-spacing: -.005em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    display: block;
+    font-size: 12.5px; font-weight: 700;
+    letter-spacing: -.005em;
+    white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
 }
-.pm-server-btn-info small { display: block; margin-top: 1px; font-size: 10.5px; font-weight: 500; color: #9aa1b0; }
+
+.pm-server-btn-info small {
+    display: block; margin-top: 1px;
+    font-size: 10.5px; font-weight: 500; color: #9aa1b0;
+}
+
 .pm-server-btn-arrow {
-    flex: 0 0 16px; color: #6b7280; display: grid; place-items: center;
+    flex: 0 0 16px; color: #6b7280;
+    display: grid; place-items: center;
     transition: transform .2s,color .2s;
 }
-.pm-server-btn:hover .pm-server-btn-arrow { color: #ff4d4d; transform: translateX(3px); }
+
+.pm-server-btn:hover .pm-server-btn-arrow {
+    color: #ff4d4d;
+    transform: translateX(3px);
+}
+
 .pm-server-btn-arrow svg { width: 14px; height: 14px; }
 
+/* ============ MODAL OVERLAY ============ */
 .pm-modal-overlay {
-    position: fixed; inset: 0; z-index: 15000;
+    position: fixed; inset: 0;
+    z-index: 15000;
     display: flex; align-items: center; justify-content: center;
-    padding: 16px; background: rgba(0,0,0,.6);
-    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    padding: 16px;
+    background: rgba(0,0,0,.6);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
     opacity: 0; visibility: hidden;
     transition: opacity .28s ease, visibility .28s ease;
 }
+
 .pm-modal-overlay.open { opacity: 1; visibility: visible; }
 
 .pm-modal-card {
     width: min(340px, calc(100vw - 24px));
     max-height: calc(100dvh - 40px);
     background: linear-gradient(160deg,var(--panel-1),var(--panel-2));
-    border: 1px solid var(--border); border-radius: 16px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
     box-shadow: 0 30px 90px rgba(0,0,0,.75);
-    display: flex; flex-direction: column; overflow: hidden;
+    display: flex; flex-direction: column;
+    overflow: hidden;
     animation: pmModalIn .3s cubic-bezier(.2,.9,.3,1.1);
 }
-@keyframes pmModalIn { from { opacity: 0; transform: translateY(14px) scale(.96); } to { opacity: 1; transform: none; } }
+
+@keyframes pmModalIn {
+    from { opacity: 0; transform: translateY(14px) scale(.96); }
+    to { opacity: 1; transform: none; }
+}
 
 .pm-modal-head {
     padding: 14px 16px 11px;
@@ -888,27 +1022,66 @@ html, body {
     border-bottom: 1px solid rgba(255,255,255,.06);
     position: relative;
 }
+
 .pm-modal-logo {
     flex: 0 0 36px; width: 36px; height: 36px;
-    display: grid; place-items: center; border-radius: 10px;
+    display: grid; place-items: center;
+    border-radius: 10px;
     background: linear-gradient(145deg,rgba(255,0,0,.22),rgba(255,0,0,.06));
-    border: 1px solid rgba(255,0,0,.35); color: #ff4d4d;
+    border: 1px solid rgba(255,0,0,.35);
+    color: #ff4d4d;
 }
+
 .pm-modal-logo svg { width: 18px; height: 18px; }
 .pm-modal-head-text { flex: 1; min-width: 0; }
-.pm-modal-head-text small {
-    display: block; font-size: 8.5px; letter-spacing: .14em;
-    font-weight: 800; color: #ff5c5c; text-transform: uppercase; margin-bottom: 1px;
-}
-.pm-modal-head-text h1 { margin: 0; font-size: 13.5px; font-weight: 800; line-height: 1.2; letter-spacing: -.01em; overflow-wrap: anywhere; }
 
-.pm-modal-body { padding: 11px 16px 16px; overflow-y: auto; overscroll-behavior: contain; }
+.pm-modal-head-text small {
+    display: block;
+    font-size: 8.5px;
+    letter-spacing: .14em;
+    font-weight: 800;
+    color: #ff5c5c;
+    text-transform: uppercase;
+    margin-bottom: 1px;
+}
+
+.pm-modal-head-text h1 {
+    margin: 0; font-size: 13.5px; font-weight: 800;
+    line-height: 1.2; letter-spacing: -.01em;
+    overflow-wrap: anywhere;
+}
+
+.pm-modal-close {
+    flex: 0 0 30px; width: 30px; height: 30px;
+    display: grid; place-items: center;
+    border: 1px solid rgba(255,255,255,.15);
+    border-radius: 8px;
+    background: rgba(255,255,255,.06);
+    color: #fff; cursor: pointer;
+    transition: background .2s, border-color .2s;
+}
+
+.pm-modal-close:hover {
+    background: rgba(255,60,60,.2);
+    border-color: rgba(255,60,60,.4);
+}
+
+.pm-modal-close svg { width: 14px; height: 14px; }
+
+.pm-modal-body {
+    padding: 11px 16px 16px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
 .pm-modal-foot {
     padding: 9px 16px 12px;
     border-top: 1px solid rgba(255,255,255,.06);
-    color: #7d8494; font-size: 9.5px; font-weight: 500;
+    color: #7d8494;
+    font-size: 9.5px; font-weight: 500;
     text-align: center; letter-spacing: .01em;
 }
+
 .pm-modal-foot:empty { display: none; border: 0; padding: 0; }
 
 @media (max-width:340px) {
@@ -922,20 +1095,26 @@ html, body {
     .pm-server-btn-info strong { font-size: 11.5px; }
     .pm-server-btn-info small { font-size: 9.5px; }
 }
+
 @media (max-height:440px) {
     .pm-modal-card { max-height: 94dvh; }
     .pm-modal-head { padding-top: 9px; }
     .pm-modal-body { padding-top: 7px; }
     .pm-server-btn { min-height: 36px; }
 }
+
 @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+    *, *::before, *::after {
+        animation-duration: .01ms !important;
+        transition-duration: .01ms !important;
+    }
 }
 </style>
 </head>
 
 <body>
 
+<!-- Player stage (iframe) -->
 <div id="pm-player-stage" aria-hidden="true">
     <iframe id="pm-frame"
             allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
@@ -944,6 +1123,7 @@ html, body {
     </iframe>
 </div>
 
+<!-- Tela inicial -->
 <div id="pm-screen" role="dialog" aria-modal="true" aria-labelledby="pm-heading">
     <section class="pm-start-card">
         <header class="pm-start-head">
@@ -967,6 +1147,7 @@ html, body {
     </section>
 </div>
 
+<!-- Modal de servidores -->
 <div id="pm-servers-modal" class="pm-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="pm-servers-title" aria-hidden="true">
     <div class="pm-modal-card">
         <header class="pm-modal-head">
@@ -981,6 +1162,11 @@ html, body {
                 <small>PLAYMOZ · FONTES</small>
                 <h1 id="pm-servers-title">Escolher servidor</h1>
             </div>
+            <button class="pm-modal-close" id="pm-close-servers" aria-label="Fechar">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 6 6 18M6 6l12 12"/>
+                </svg>
+            </button>
         </header>
         <div class="pm-modal-body" id="pm-servers-list"></div>
         <footer class="pm-modal-foot" id="pm-servers-foot">Se o servidor escolhido não funcionar, tente outro.</footer>
@@ -1111,6 +1297,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.target === pmEl('pm-servers-modal')) pmCloseServersModal();
     });
 
+    pmEl('pm-close-servers').addEventListener('click', pmCloseServersModal);
+
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             if (pmEl('pm-servers-modal').classList.contains('open')) pmCloseServersModal();
@@ -1140,6 +1328,7 @@ window.addEventListener('message', ev => {
 </script>
 
 <?php
+/* ============ ANÚNCIOS ============ */
 $pmRefHost = strtolower((string)(parse_url($_SERVER["HTTP_REFERER"] ?? "", PHP_URL_HOST) ?: ""));
 $pmOwnHost = strtolower((string)($_SERVER["HTTP_HOST"] ?? ""));
 
