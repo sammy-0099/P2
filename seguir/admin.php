@@ -95,10 +95,6 @@ function pm_detect_media_type(string $url): string {
 }
 
 /* ============ DETECÇÃO DE VARIANTES HLS ============ */
-/**
- * Faz fetch de uma playlist M3U8 e retorna as variantes de vídeo ordenadas
- * da maior para a menor qualidade (máx. 5).
- */
 function pm_detect_hls_variants(string $url, string $origin = '', string $referer = ''): array {
     if (!function_exists('curl_init')) return [];
 
@@ -122,47 +118,25 @@ function pm_detect_hls_variants(string $url, string $origin = '', string $refere
     ]);
     $content = curl_exec($ch);
     $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $effectiveUrl = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
     curl_close($ch);
 
     if ($content === false || $httpCode < 200 || $httpCode >= 300) return [];
     if (strpos(ltrim($content), '#EXTM3U') !== 0) return [];
 
+    $baseUrl = $effectiveUrl !== '' ? $effectiveUrl : $url;
     $lines = preg_split('/\r?\n/', $content);
     $lines = array_map('trim', $lines);
 
     $variants = [];
-    $baseUrl = $url;
-
-    // Se a URL teve redirect, precisamos descobrir o URL final
-    // (curl_getinfo com CURLINFO_EFFECTIVE_URL)
-    if (function_exists('curl_init')) {
-        $ch2 = curl_init($url);
-        curl_setopt_array($ch2, [
-            CURLOPT_NOBODY => true,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS => 5,
-            CURLOPT_CONNECTTIMEOUT => 5,
-            CURLOPT_TIMEOUT => 8,
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            CURLOPT_HTTPHEADER => $headers,
-        ]);
-        curl_exec($ch2);
-        $effective = (string)curl_getinfo($ch2, CURLINFO_EFFECTIVE_URL);
-        curl_close($ch2);
-        if ($effective !== '') $baseUrl = $effective;
-    }
-
     $count = count($lines);
+
     for ($i = 0; $i < $count; $i++) {
         $line = $lines[$i];
         if (strpos($line, '#EXT-X-STREAM-INF:') !== 0) continue;
 
         $info = substr($line, strlen('#EXT-X-STREAM-INF:'));
 
-        // Próxima linha não-comentário é o URI da variante
         $next = '';
         for ($j = $i + 1; $j < $count; $j++) {
             if ($lines[$j] !== '' && strpos($lines[$j], '#') !== 0) {
@@ -186,7 +160,6 @@ function pm_detect_hls_variants(string $url, string $origin = '', string $refere
         ];
     }
 
-    // Playlist sem variantes mas com segmentos = mídia HLS direta
     if (empty($variants)) {
         $hasSegments = false;
         foreach ($lines as $l) {
@@ -233,9 +206,7 @@ function pm_hls_resolution(string $info): array {
 }
 
 function pm_url_absolute(string $base, string $path): string {
-    // Já é absoluto?
     if (preg_match('~^https?://~i', $path)) return $path;
-    // Protocol-relative
     if (strpos($path, '//') === 0) {
         $scheme = parse_url($base, PHP_URL_SCHEME) ?: 'https';
         return $scheme . ':' . $path;
@@ -372,27 +343,40 @@ if (isset($_GET['embed'])) {
 
     $mediaType = pm_detect_media_type($url);
 
-    // Se for HLS, tentar detectar variantes e usar a de maior qualidade
+    // ==== DETECÇÃO DE VARIANTE HLS ====
+    // Se for HLS: buscar a playlist master, escolher a melhor variante
+    // e usar ESSA variante (com o domínio/CDN dela) para tocar e baixar.
+    $detectedVariantUrl = '';
+    $detectedVariantLabel = '';
+
     if ($mediaType === 'hls' && $url !== '') {
         $variants = pm_detect_hls_variants($url, $entry['origin'] ?? '', $entry['referer'] ?? '');
         if (!empty($variants[0]['url'])) {
-            // Guarda a URL original para download (playlist master completa)
-            $entry['original_hls'] = $url;
-            $url = $variants[0]['url'];
-            $entry['url'] = $url;
-            $label = $variants[0]['label'] !== 'Qualidade desconhecida'
+            $detectedVariantUrl   = $variants[0]['url'];   // ex: embed.playmoz.xyz/....ts?hdntl=...
+            $detectedVariantLabel = $variants[0]['label'] !== 'Qualidade desconhecida'
                 ? $variants[0]['label']
                 : $label;
+            $label = $detectedVariantLabel;
+
+            // Guardar variante detectada no token para usar no player e no download
+            $entry['url']         = $detectedVariantUrl;
+            $entry['detected']    = $detectedVariantUrl;
+            $entry['label']       = $label;
             pm_store_put($token, $entry);
         }
     }
+
+    // URL final para o player:
+    // - Se detectou variante → usa a variante (CDN próprio)
+    // - Senão → usa a original
+    $playUrl = $detectedVariantUrl !== '' ? $detectedVariantUrl : $url;
 
     // Se for HLS ou DASH, usar proxy para evitar bloqueios de CORS/headers
     $proxyUrl = '';
     if (in_array($mediaType, ['hls', 'dash'], true)) {
         $proxyToken = bin2hex(random_bytes(16));
         pm_store_put($proxyToken, [
-            'url' => $url,
+            'url' => $playUrl,
             'label' => $label,
             'origin' => $entry['origin'] ?? '',
             'referer' => $entry['referer'] ?? '',
@@ -401,12 +385,14 @@ if (isset($_GET['embed'])) {
         $proxyUrl = $self . '?stream=' . $proxyToken;
     }
 
-    $playUrl = $proxyUrl ?: $url;
+    $finalPlayUrl = $proxyUrl ?: $playUrl;
 
-    // URL para download: para HLS preferir a playlist master original
-    $downloadUrl = $entry['original_hls'] ?? $url;
+    // ==== DOWNLOAD ====
+    // Usar o link detectado (variante), não a master, nem o direct_source.
+    // Fallback: se não detectou, usa a URL original.
+    $downloadUrl = $detectedVariantUrl !== '' ? $detectedVariantUrl : $url;
 
-    $urlJs = json_encode($playUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
+    $urlJs = json_encode($finalPlayUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
     $originalUrlJs = json_encode($downloadUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
     $labelJs = json_encode($label, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $posterJs = json_encode($poster, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
@@ -443,6 +429,30 @@ if (isset($_GET['embed'])) {
  .down-list li:hover > a { color:#fff }
  .down-list li a { color:#fff; text-decoration:none; font-family:"Open-Sans", sans-serif; font-size:18px; width:100% }
  .jw-icon.jw-icon-inline.jw-button-color.jw-reset.jw-icon-rewind { display:none; }
+
+ /* Overlay de "A verificar a fonte" (evita tela branca) */
+ #pm-loading{
+   position:fixed;inset:0;background:#000;display:flex;
+   align-items:center;justify-content:center;z-index:25;
+   font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+   transition:opacity .3s ease,visibility .3s ease;
+ }
+ #pm-loading.off{opacity:0;visibility:hidden;pointer-events:none}
+ #pm-loading .box{
+   text-align:center;padding:0 24px;
+ }
+ #pm-loading .spin{
+   width:56px;height:56px;border-radius:50%;
+   border:4px solid rgba(255,255,255,.08);border-top-color:#ff3333;
+   animation:pmSpin .8s linear infinite;margin:0 auto 22px;
+ }
+ #pm-loading h2{
+   margin:0 0 8px;font-size:16px;font-weight:700;color:#fff;
+ }
+ #pm-loading p{
+   margin:0;font-size:13px;color:#9aa1b0;line-height:1.5;max-width:280px;
+ }
+ @keyframes pmSpin{to{transform:rotate(360deg)}}
 
  /* Overlay elegante para erro de reprodução (caso ocorra) */
  #pm-err{
@@ -483,6 +493,15 @@ if (isset($_GET['embed'])) {
 </style>
 </head>
 <body>
+
+<div id="pm-loading">
+  <div class="box">
+    <div class="spin"></div>
+    <h2>A verificar a fonte</h2>
+    <p>Aguarde por favor, estamos a selecionar a melhor qualidade disponível.</p>
+  </div>
+</div>
+
 <script>
 function goBack(){
   try{
@@ -533,6 +552,14 @@ function pmShowErr(){
 function pmHideErr(){
   var el = document.getElementById('pm-err');
   if (el) el.classList.remove('on');
+}
+function pmHideLoading(){
+  var el = document.getElementById('pm-loading');
+  if (el) el.classList.add('off');
+}
+function pmShowLoading(){
+  var el = document.getElementById('pm-loading');
+  if (el) el.classList.remove('off');
 }
 
 var PM_MEDIA_TYPE = <?= $mediaTypeJs ?>;
@@ -589,6 +616,22 @@ var PM_ORIGINAL_URL = <?= $originalUrlJs ?>;
 
   player.setup(config);
 
+  // Esconder o loading assim que o player começar a carregar
+  player.on('loadedmetadata', pmHideLoading);
+  player.on('play', function(){ pmHideLoading(); pmHideErr(); });
+  player.on('buffer', pmHideLoading);
+
+  // Timeout de segurança: se em 12s não carregar nada, esconde o loading
+  // (deixa o player mostrar o próprio estado ou erro)
+  setTimeout(function(){
+    try {
+      if (player.getState && player.getState() === 'idle') {
+        // ainda idle, mas não bloquear o utilizador
+      }
+    } catch(e){}
+    pmHideLoading();
+  }, 12000);
+
   player.on('error', function(err) {
     console.warn('JW Player error:', err);
 
@@ -623,16 +666,16 @@ var PM_ORIGINAL_URL = <?= $originalUrlJs ?>;
         window.player = player;
       } catch(e) {
         console.error('Falha ao recarregar:', e);
+        pmHideLoading();
         pmShowErr();
       }
     } else {
+      pmHideLoading();
       pmShowErr();
     }
   });
 
-  player.on('mediaError', pmShowErr);
-  player.on('play', pmHideErr);
-  player.on('buffer', pmHideErr);
+  player.on('mediaError', function(){ pmHideLoading(); pmShowErr(); });
 
   player.addButton('<svg xmlns="http://www.w3.org/2000/svg" class="jw-svg-icon" viewBox="0 0 240 240" focusable="false"><path d="m 25.993957,57.778 v 125.3 c 0.03604,2.63589 2.164107,4.76396 4.8,4.8 h 62.7 v -19.3 h -48.2 v -96.4 H 160.99396 v 19.3 c 0,5.3 3.6,7.2 8,4.3 l 41.8,-27.9 c 2.93574,-1.480087 4.13843,-5.04363 2.7,-8 -0.57502,-1.174985 -1.52502,-2.124979 -2.7,-2.7 l -41.8,-27.9 c -4.4,-2.9 -8,-1 -8,4.3 v 19.3 H 30.893957 c -2.689569,0.03972 -4.860275,2.210431 -4.9,4.9 z m 163.422413,73.04577 c -3.72072,-6.30626 -10.38421,-10.29683 -17.7,-10.6 -7.31579,0.30317 -13.97928,4.29374 -17.7,10.6 -8.60009,14.23525 -8.60009,32.06475 0,46.3 3.72072,6.30626 10.38421,10.29683 17.7,10.6 7.31579,-0.30317 13.97928,-4.29374 17.7,-10.6 8.60009,-14.23525 8.60009,-32.06475 0,-46.3 z m -17.7,47.2 c -7.8,0 -14.4,-11 -14.4,-24.1 0,-13.1 6.6,-24.1 14.4,-24.1 7.8,0 14.4,11 14.4,24.1 0,13.1 -6.5,24.1 -14.4,24.1 z m -47.77056,9.72863 v -51 l -4.8,4.8 -6.8,-6.8 13,-12.99999 c 3.02543,-3.03598 8.21053,-0.88605 8.2,3.4 v 62.69999 z"></path></svg>', "Avançar 10s", function () { player.seek(player.getPosition() + 10); }, "Avançar 10s");
 
