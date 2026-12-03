@@ -1051,23 +1051,6 @@ html, body {
     overflow-wrap: anywhere;
 }
 
-.pm-modal-close {
-    flex: 0 0 30px; width: 30px; height: 30px;
-    display: grid; place-items: center;
-    border: 1px solid rgba(255,255,255,.15);
-    border-radius: 8px;
-    background: rgba(255,255,255,.06);
-    color: #fff; cursor: pointer;
-    transition: background .2s, border-color .2s;
-}
-
-.pm-modal-close:hover {
-    background: rgba(255,60,60,.2);
-    border-color: rgba(255,60,60,.4);
-}
-
-.pm-modal-close svg { width: 14px; height: 14px; }
-
 .pm-modal-body {
     padding: 11px 16px 16px;
     overflow-y: auto;
@@ -1162,11 +1145,7 @@ html, body {
                 <small>PLAYMOZ · FONTES</small>
                 <h1 id="pm-servers-title">Escolher servidor</h1>
             </div>
-            <button class="pm-modal-close" id="pm-close-servers" aria-label="Fechar">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M18 6 6 18M6 6l12 12"/>
-                </svg>
-            </button>
+            <!-- Botão X removido daqui -->
         </header>
         <div class="pm-modal-body" id="pm-servers-list"></div>
         <footer class="pm-modal-foot" id="pm-servers-foot">Se o servidor escolhido não funcionar, tente outro.</footer>
@@ -1297,7 +1276,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.target === pmEl('pm-servers-modal')) pmCloseServersModal();
     });
 
-    pmEl('pm-close-servers').addEventListener('click', pmCloseServersModal);
+    // Linha do event listener do botão "X" removida
 
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
