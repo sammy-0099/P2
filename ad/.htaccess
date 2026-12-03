@@ -1,0 +1,45 @@
+# ============================================
+# PlayMoz · Proteção de credenciais
+# ============================================
+
+# Bloquear acesso a ficheiros JSON sensíveis
+<FilesMatch "(firebase-config\.json|.*-service-account\.json|service-account\.json|\.env|composer\.(json|lock))$">
+    Require all denied
+</FilesMatch>
+
+# Bloquear listagem de diretórios
+Options -Indexes
+
+# Bloquear acesso a ficheiros ocultos (.htaccess, .git, .env, etc.)
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>
+
+# Bloquear acesso a ficheiros de backup e temporários
+<FilesMatch "(\.bak|\.backup|\.old|\.tmp|\.swp|~|\.log|\.sql|\.sqlite|\.db)$">
+    Require all denied
+</FilesMatch>
+
+# Bloquear métodos HTTP não usados
+<LimitExcept GET POST>
+    Require all denied
+</LimitExcept>
+
+# Cabeçalhos de segurança
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "no-referrer"
+    Header always set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+    Header unset X-Powered-By
+</IfModule>
+
+# Impedir download de ficheiros sensíveis via extensão
+<FilesMatch "\.(json|env|ini|conf|log|bak|sql|sqlite)$">
+    Require all denied
+</FilesMatch>
+
+# Permitir apenas o teu painel PHP
+<Files "painel-fcm.php">
+    Require all granted
+</Files>
