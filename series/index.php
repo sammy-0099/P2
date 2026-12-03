@@ -1,5 +1,5 @@
 <?php
-/** PlayMoz: Player de Séries (s.json + API em tempo real) - Plyr.io */
+/** PlayMoz: Player de Séries (s.json + API em tempo real) - Plyr.io + HLS Variant Detection */
 define('JSON_FILE_SERIES', dirname(__DIR__) . '/s.json');
 define('XTREAM_BASE', 'http://mgeb.casa');
 define('XTREAM_USER', 'Feljo');
@@ -109,6 +109,145 @@ function pm_store_get(string $token): ?array {
     return $data;
 }
 
+/* ============ DETECÇÃO DE VARIANTES HLS ============ */
+function pm_detect_hls_variants(string $url, string $origin = '', string $referer = ''): array {
+    if (!function_exists('curl_init')) return [];
+
+    $headers = array_filter([
+        'Accept: */*',
+        $origin ? 'Origin: ' . $origin : null,
+        $referer ? 'Referer: ' . $referer : null,
+    ]);
+
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 5,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 10,
+        CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => false,
+        CURLOPT_HTTPHEADER => $headers,
+    ]);
+    $content = curl_exec($ch);
+    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $effectiveUrl = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+    curl_close($ch);
+
+    if ($content === false || $httpCode < 200 || $httpCode >= 300) return [];
+    if (strpos(ltrim($content), '#EXTM3U') !== 0) return [];
+
+    $baseUrl = $effectiveUrl !== '' ? $effectiveUrl : $url;
+    $lines = preg_split('/\r?\n/', $content);
+    $lines = array_map('trim', $lines);
+
+    $variants = [];
+    $count = count($lines);
+
+    for ($i = 0; $i < $count; $i++) {
+        $line = $lines[$i];
+        if (strpos($line, '#EXT-X-STREAM-INF:') !== 0) continue;
+
+        $info = substr($line, strlen('#EXT-X-STREAM-INF:'));
+
+        $next = '';
+        for ($j = $i + 1; $j < $count; $j++) {
+            if ($lines[$j] !== '' && strpos($lines[$j], '#') !== 0) {
+                $next = $lines[$j];
+                break;
+            }
+        }
+        if ($next === '' || !pm_hls_is_video($info)) continue;
+
+        $res = pm_hls_resolution($info);
+        $bw = 0;
+        if (preg_match('/BANDWIDTH=(\d+)/i', $info, $m)) $bw = (int)$m[1];
+
+        $variants[] = [
+            'url'        => pm_url_absolute($baseUrl, $next),
+            'label'      => $res['label'],
+            'width'      => $res['width'],
+            'height'     => $res['height'],
+            'bandwidth'  => $bw,
+            'info'       => $info,
+        ];
+    }
+
+    if (empty($variants)) {
+        $hasSegments = false;
+        foreach ($lines as $l) {
+            if (strpos($l, '#EXTINF:') === 0) { $hasSegments = true; break; }
+        }
+        if ($hasSegments) {
+            $variants[] = [
+                'url'       => $baseUrl,
+                'label'     => 'Playlist HLS direta',
+                'width'     => 0,
+                'height'    => 0,
+                'bandwidth' => 0,
+                'info'      => 'Playlist de mídia sem variantes declaradas',
+            ];
+        }
+    }
+
+    usort($variants, function ($a, $b) {
+        return ($b['height'] - $a['height']) ?: ($b['bandwidth'] - $a['bandwidth']);
+    });
+
+    return array_slice($variants, 0, 5);
+}
+
+function pm_hls_is_video(string $info): bool {
+    if (preg_match('/CODECS="([^"]+)"/i', $info, $m)) {
+        $list = strtolower($m[1]);
+        $videoCodecs = ['avc1','avc3','hvc1','hev1','vp8','vp9','vp09','av01','theora'];
+        $hasVideo = false;
+        foreach ($videoCodecs as $vc) {
+            if (strpos($list, $vc) !== false) { $hasVideo = true; break; }
+        }
+        if (!$hasVideo) return false;
+    }
+    if (preg_match('/RESOLUTION=\d+x\d+/i', $info)) return true;
+    return false;
+}
+
+function pm_hls_resolution(string $info): array {
+    if (preg_match('/RESOLUTION=(\d+)x(\d+)/i', $info, $m)) {
+        return ['width' => (int)$m[1], 'height' => (int)$m[2], 'label' => $m[2] . 'p'];
+    }
+    return ['width' => 0, 'height' => 0, 'label' => 'Qualidade desconhecida'];
+}
+
+function pm_url_absolute(string $base, string $path): string {
+    if (preg_match('~^https?://~i', $path)) return $path;
+    if (strpos($path, '//') === 0) {
+        $scheme = parse_url($base, PHP_URL_SCHEME) ?: 'https';
+        return $scheme . ':' . $path;
+    }
+    $p = parse_url($base);
+    if (!$p || empty($p['scheme']) || empty($p['host'])) return $path;
+
+    $scheme = $p['scheme'];
+    $host   = $p['host'];
+    $port   = isset($p['port']) ? ':' . $p['port'] : '';
+    $auth   = '';
+    if (isset($p['user'])) {
+        $auth = $p['user'];
+        if (isset($p['pass'])) $auth .= ':' . $p['pass'];
+        $auth .= '@';
+    }
+
+    if (strpos($path, '/') === 0) {
+        return "$scheme://$auth$host$port$path";
+    }
+
+    $dir = isset($p['path']) ? $p['path'] : '/';
+    $dir = substr($dir, 0, strrpos($dir, '/') + 1);
+    return "$scheme://$auth$host$port$dir$path";
+}
+
 /* ============ PLAYER EMBUTIDO (Plyr.io) ============ */
 if (isset($_GET['embed'])) {
 
@@ -134,7 +273,36 @@ if (isset($_GET['embed'])) {
     $isHls = (bool)preg_match('/\.m3u8(?:[?#]|$)/i', $url);
     $isDash = (bool)preg_match('/\.mpd(?:[?#]|$)/i', $url);
 
-    $urlJs = json_encode($url, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
+    // ==== DETECÇÃO DE VARIANTE HLS ====
+    // Se for HLS: buscar a playlist master, escolher a melhor variante
+    // e usar ESSA variante (com o domínio/CDN dela) para tocar e baixar.
+    $detectedVariantUrl = '';
+    $detectedVariantLabel = '';
+
+    if ($isHls && $url !== '') {
+        $variants = pm_detect_hls_variants($url, $entry['origin'] ?? '', $entry['referer'] ?? '');
+        if (!empty($variants[0]['url'])) {
+            $detectedVariantUrl   = $variants[0]['url'];
+            $detectedVariantLabel = $variants[0]['label'] !== 'Qualidade desconhecida'
+                ? $variants[0]['label']
+                : $label;
+            $label = $detectedVariantLabel;
+
+            $entry['url']      = $detectedVariantUrl;
+            $entry['detected'] = $detectedVariantUrl;
+            $entry['label']    = $label;
+            pm_store_put($token, $entry);
+        }
+    }
+
+    // URL final usada no player: sempre a URL detectada (ou original se não for HLS).
+    // NÃO usamos proxy para HLS — o browser pede diretamente ao domínio real.
+    $playUrl = $detectedVariantUrl !== '' ? $detectedVariantUrl : $url;
+
+    // Download: mesmo link capturado (sem proxy).
+    $downloadUrl = $playUrl;
+
+    $urlJs = json_encode($playUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
     $labelJs = json_encode($label, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $posterJs = json_encode($poster, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
     $isHlsJs = $isHls ? 'true' : 'false';
@@ -231,6 +399,24 @@ html, body {
 body.pm-fullscreen .pm-top-actions { display: none !important; }
 .pm-video-container .plyr--fullscreen-fallback ~ .pm-top-actions,
 .pm-video-container .plyr--fullscreen-active ~ .pm-top-actions { display: none !important; }
+
+/* ============ OVERLAY "A VERIFICAR A FONTE" ============ */
+#pm-loading{
+   position:fixed;inset:0;background:#000;display:flex;
+   align-items:center;justify-content:center;z-index:20000;
+   font-family:'Inter',system-ui,-apple-system,sans-serif;
+   transition:opacity .3s ease,visibility .3s ease;
+}
+#pm-loading.off{opacity:0;visibility:hidden;pointer-events:none}
+#pm-loading .box{ text-align:center;padding:0 24px; }
+#pm-loading .spin{
+   width:56px;height:56px;border-radius:50%;
+   border:4px solid rgba(255,255,255,.08);border-top-color:#ff3333;
+   animation:pmSpin .8s linear infinite;margin:0 auto 22px;
+}
+#pm-loading h2{ margin:0 0 8px;font-size:16px;font-weight:700;color:#fff; }
+#pm-loading p{ margin:0;font-size:13px;color:#9aa1b0;line-height:1.5;max-width:280px; }
+@keyframes pmSpin{to{transform:rotate(360deg)}}
 
 /* ============ BOTÕES NO TOPO ============ */
 .pm-top-actions {
@@ -354,7 +540,7 @@ body.pm-fullscreen .pm-top-actions { display: none !important; }
     position: fixed; inset: 0;
     background: #000; display: none;
     align-items: center; justify-content: center;
-    z-index: 20000;
+    z-index: 25000;
     font-family: 'Inter', system-ui, sans-serif;
 }
 
@@ -412,6 +598,14 @@ body.pm-fullscreen .pm-top-actions { display: none !important; }
 
 <body>
 
+<div id="pm-loading">
+  <div class="box">
+    <div class="spin"></div>
+    <h2>A verificar a fonte</h2>
+    <p>Aguarde por favor, estamos a selecionar a melhor qualidade disponível.</p>
+  </div>
+</div>
+
 <div id="pm-player-wrap">
     <div class="pm-video-container">
         <video id="pm-video" playsinline controls crossorigin></video>
@@ -460,6 +654,16 @@ const videoEl = document.getElementById('pm-video');
 let hlsInstance = null;
 let dashInstance = null;
 
+/* ============ LOADING ============ */
+function pmHideLoading() {
+    var el = document.getElementById('pm-loading');
+    if (el) el.classList.add('off');
+}
+function pmShowLoading() {
+    var el = document.getElementById('pm-loading');
+    if (el) el.classList.remove('off');
+}
+
 /* ============ CONFIGURAR FONTE ============ */
 function pmSetupSource() {
     videoEl.poster = PM_POSTER;
@@ -475,6 +679,7 @@ function pmSetupSource() {
         hlsInstance.attachMedia(videoEl);
         hlsInstance.on(Hls.Events.MANIFEST_PARSED, function() {
             console.log('HLS carregado:', PM_LABEL);
+            pmHideLoading();
         });
         hlsInstance.on(Hls.Events.ERROR, function(evt, data) {
             console.warn('HLS erro:', data);
@@ -484,6 +689,7 @@ function pmSetupSource() {
                 } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
                     hlsInstance.recoverMediaError();
                 } else {
+                    pmHideLoading();
                     pmShowErr();
                 }
             }
@@ -493,8 +699,11 @@ function pmSetupSource() {
         dashInstance.initialize(videoEl, PM_URL, true);
         dashInstance.on('error', function(e) {
             console.warn('DASH erro:', e);
+            pmHideLoading();
             pmShowErr();
         });
+        // Dash normalmente dispara canPlay; escondemos também após timeout
+        setTimeout(pmHideLoading, 3000);
     } else {
         videoEl.src = PM_URL;
     }
@@ -540,8 +749,12 @@ function pmHideErr() {
     if (el) el.classList.remove('on');
 }
 
-player.on('error', pmShowErr);
-player.on('play', pmHideErr);
+player.on('error', function(){ pmHideLoading(); pmShowErr(); });
+player.on('play', function(){ pmHideLoading(); pmHideErr(); });
+player.on('ready', function(){ setTimeout(pmHideLoading, 1200); });
+
+/* Timeout de segurança: esconde o loading em 12s mesmo que nada carregue */
+setTimeout(pmHideLoading, 12000);
 
 /* ============ TELA CHEIA / ROTAÇÃO ============ */
 function pmApplyFullscreenFix() {
@@ -747,7 +960,7 @@ function pmInjectTopActions() {
 
     const btnDownload = document.createElement('a');
     btnDownload.className = 'pm-icon-btn';
-    btnDownload.href = PM_URL;
+    btnDownload.href = PM_URL;  // ← link capturado (variante), igual ao player
     btnDownload.download = 'PlayMoz-episodio.mp4';
     btnDownload.target = '_blank';
     btnDownload.rel = 'noopener';
@@ -777,7 +990,7 @@ pmInjectTopActions();
     exit;
 }
 
-/* ============ PROXY STREAM ============ */
+/* ============ PROXY STREAM (fallback MP4 apenas) ============ */
 if (isset($_GET['stream'])) {
     $token = (string)$_GET['stream'];
     $entry = pm_store_get($token);
@@ -869,6 +1082,8 @@ if ($id !== null && $id !== '') {
                     'url'    => $src['url'],
                     'label'  => 'Servidor ' . ($i + 1),
                     'poster' => $media['stream_icon'] ?? ($media['info']['movie_image'] ?? ''),
+                    'origin' => 'https://mgeb.casa',
+                    'referer' => 'https://mgeb.casa/',
                 ]);
                 $self = strtok($_SERVER['REQUEST_URI'] ?? '/', '?');
                 $fontesJson[] = [
