@@ -1,5 +1,5 @@
 <?php
-/** PlayMoz: Player de Filmes (a.json) - JW Player + HLS.js Engine + Proxy + HLS Variant Detection */
+/** PlayMoz: Player de Filmes (a.json) - JW Player + HLS.js Engine + HLS Variant Detection */
 define('JSON_FILE_VOD', dirname(__DIR__) . '/a.json');
 define('STREAM_DIR', sys_get_temp_dir() . '/pm_streams');
 define('STREAM_TTL', 3600);
@@ -233,7 +233,7 @@ function pm_url_absolute(string $base, string $path): string {
     return "$scheme://$auth$host$port$dir$path";
 }
 
-/* ============ PROXY STREAM ============ */
+/* ============ PROXY STREAM (mantido apenas para MP4 / fallback) ============ */
 if (isset($_GET['stream'])) {
     $token = (string)$_GET['stream'];
     $entry = pm_store_get($token);
@@ -344,55 +344,35 @@ if (isset($_GET['embed'])) {
     $mediaType = pm_detect_media_type($url);
 
     // ==== DETECÇÃO DE VARIANTE HLS ====
-    // Se for HLS: buscar a playlist master, escolher a melhor variante
-    // e usar ESSA variante (com o domínio/CDN dela) para tocar e baixar.
+    // Para HLS, escolhemos a melhor variante (a URL já vem com o domínio real
+    // tipo embed.playmoz.xyz/...ts?hdntl=...).
     $detectedVariantUrl = '';
     $detectedVariantLabel = '';
 
     if ($mediaType === 'hls' && $url !== '') {
         $variants = pm_detect_hls_variants($url, $entry['origin'] ?? '', $entry['referer'] ?? '');
         if (!empty($variants[0]['url'])) {
-            $detectedVariantUrl   = $variants[0]['url'];   // ex: embed.playmoz.xyz/....ts?hdntl=...
+            $detectedVariantUrl   = $variants[0]['url'];
             $detectedVariantLabel = $variants[0]['label'] !== 'Qualidade desconhecida'
                 ? $variants[0]['label']
                 : $label;
             $label = $detectedVariantLabel;
 
-            // Guardar variante detectada no token para usar no player e no download
-            $entry['url']         = $detectedVariantUrl;
-            $entry['detected']    = $detectedVariantUrl;
-            $entry['label']       = $label;
+            $entry['url']      = $detectedVariantUrl;
+            $entry['detected'] = $detectedVariantUrl;
+            $entry['label']    = $label;
             pm_store_put($token, $entry);
         }
     }
 
-    // URL final para o player:
-    // - Se detectou variante → usa a variante (CDN próprio)
-    // - Senão → usa a original
+    // URL final usada no player: sempre a URL detectada (ou original se não for HLS).
+    // NÃO usamos proxy para HLS — o browser pede diretamente ao domínio real.
     $playUrl = $detectedVariantUrl !== '' ? $detectedVariantUrl : $url;
 
-    // Se for HLS ou DASH, usar proxy para evitar bloqueios de CORS/headers
-    $proxyUrl = '';
-    if (in_array($mediaType, ['hls', 'dash'], true)) {
-        $proxyToken = bin2hex(random_bytes(16));
-        pm_store_put($proxyToken, [
-            'url' => $playUrl,
-            'label' => $label,
-            'origin' => $entry['origin'] ?? '',
-            'referer' => $entry['referer'] ?? '',
-        ]);
-        $self = strtok($_SERVER['REQUEST_URI'] ?? '/', '?');
-        $proxyUrl = $self . '?stream=' . $proxyToken;
-    }
+    // Download: mesmo link capturado (sem proxy).
+    $downloadUrl = $playUrl;
 
-    $finalPlayUrl = $proxyUrl ?: $playUrl;
-
-    // ==== DOWNLOAD ====
-    // Usar o link detectado (variante), não a master, nem o direct_source.
-    // Fallback: se não detectou, usa a URL original.
-    $downloadUrl = $detectedVariantUrl !== '' ? $detectedVariantUrl : $url;
-
-    $urlJs = json_encode($finalPlayUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
+    $urlJs = json_encode($playUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
     $originalUrlJs = json_encode($downloadUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
     $labelJs = json_encode($label, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $posterJs = json_encode($poster, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
@@ -438,20 +418,14 @@ if (isset($_GET['embed'])) {
    transition:opacity .3s ease,visibility .3s ease;
  }
  #pm-loading.off{opacity:0;visibility:hidden;pointer-events:none}
- #pm-loading .box{
-   text-align:center;padding:0 24px;
- }
+ #pm-loading .box{ text-align:center;padding:0 24px; }
  #pm-loading .spin{
    width:56px;height:56px;border-radius:50%;
    border:4px solid rgba(255,255,255,.08);border-top-color:#ff3333;
    animation:pmSpin .8s linear infinite;margin:0 auto 22px;
  }
- #pm-loading h2{
-   margin:0 0 8px;font-size:16px;font-weight:700;color:#fff;
- }
- #pm-loading p{
-   margin:0;font-size:13px;color:#9aa1b0;line-height:1.5;max-width:280px;
- }
+ #pm-loading h2{ margin:0 0 8px;font-size:16px;font-weight:700;color:#fff; }
+ #pm-loading p{ margin:0;font-size:13px;color:#9aa1b0;line-height:1.5;max-width:280px; }
  @keyframes pmSpin{to{transform:rotate(360deg)}}
 
  /* Overlay elegante para erro de reprodução (caso ocorra) */
@@ -616,21 +590,11 @@ var PM_ORIGINAL_URL = <?= $originalUrlJs ?>;
 
   player.setup(config);
 
-  // Esconder o loading assim que o player começar a carregar
   player.on('loadedmetadata', pmHideLoading);
   player.on('play', function(){ pmHideLoading(); pmHideErr(); });
   player.on('buffer', pmHideLoading);
 
-  // Timeout de segurança: se em 12s não carregar nada, esconde o loading
-  // (deixa o player mostrar o próprio estado ou erro)
-  setTimeout(function(){
-    try {
-      if (player.getState && player.getState() === 'idle') {
-        // ainda idle, mas não bloquear o utilizador
-      }
-    } catch(e){}
-    pmHideLoading();
-  }, 12000);
+  setTimeout(function(){ pmHideLoading(); }, 12000);
 
   player.on('error', function(err) {
     console.warn('JW Player error:', err);
