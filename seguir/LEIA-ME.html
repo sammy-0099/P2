@@ -1,54 +1,193 @@
-TOPPLAY — INSTALAÇÃO E CONFIGURAÇÃO
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Logs de Sessão</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 20px; background: #f5f5f5; }
+    .card { background: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.1); margin-bottom: 20px; }
+    h2 { margin-top: 0; color: #333; }
+    .info { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee; }
+    .info:last-child { border-bottom: none; }
+    .label { font-weight: 600; color: #555; }
+    .value { color: #0066cc; font-family: monospace; }
+    button { padding: 10px 16px; background: #dc3545; color: #fff; border: none; border-radius: 6px; cursor: pointer; }
+    button:hover { background: #c82333; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+    th, td { padding: 8px; text-align: left; border-bottom: 1px solid #ddd; }
+    th { background: #f0f0f0; }
+  </style>
+</head>
+<body>
 
-1. Envie TODO o conteúdo desta pasta para a pasta pública do domínio (ex.: public_html/).
-2. Confirme que o servidor utiliza PHP 8.0 ou superior e que as extensões OpenSSL e JSON estão ativas.
-3. A pasta private_data precisa de permissão de escrita para o PHP (normalmente 755 ou 775, conforme o alojamento). Não a torne pública; o .htaccess bloqueia o acesso direto.
-4. Abra https://SEU-DOMINIO/ para ver a página inicial. O utilizador escolhe separadamente “Entrar na minha conta” ou “Criar uma conta gratuita”.
-5. O administrador acede por https://SEU-DOMINIO/admin.php.
+  <div class="card">
+    <h2>📊 Informações da Sessão</h2>
+    <div class="info">
+      <span class="label">Tempo de carregamento:</span>
+      <span class="value" id="loadTime">--</span>
+    </div>
+    <div class="info">
+      <span class="label">Tempo na página:</span>
+      <span class="value" id="stayTime">--</span>
+    </div>
+    <div class="info">
+      <span class="label">User-Agent:</span>
+      <span class="value" id="userAgent">--</span>
+    </div>
+    <div class="info">
+      <span class="label">Plataforma:</span>
+      <span class="value" id="platform">--</span>
+    </div>
+    <div class="info">
+      <span class="label">Idioma:</span>
+      <span class="value" id="language">--</span>
+    </div>
+    <div class="info">
+      <span class="label">Resolução:</span>
+      <span class="value" id="resolution">--</span>
+    </div>
+    <div class="info">
+      <span class="label">Sessão iniciada em:</span>
+      <span class="value" id="sessionStart">--</span>
+    </div>
+  </div>
 
-CREDENCIAIS ADMINISTRATIVAS INICIAIS
-Email: admin@topplay.local
-Palavra-passe: TopPlay@2026!
-Altere a palavra-passe no painel administrativo após o primeiro acesso. Se estas credenciais não corresponderem ao hash que já estava na sua base de dados, use a palavra-passe de administrador que já tinha configurado. A base de dados original foi preservada.
+  <div class="card">
+    <h2>🗂️ Histórico de Logs</h2>
+    <button onclick="limparLogs()">Limpar Logs</button>
+    <table id="logsTable">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Data/Hora</th>
+          <th>Carregamento (ms)</th>
+          <th>Permanência (s)</th>
+          <th>User-Agent</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
 
-TARIFA DE CRÉDITOS
-O custo é cobrado uma única vez e exclusivamente quando o token é gerado com sucesso. Não existe consumo diário nem desconto durante a validade.
-1 dia = 2 créditos
-2 a 7 dias = 3 créditos
-8 a 15 dias = 4 créditos
-16 a 30 dias = 5 créditos
-31 a 45 dias = 7 créditos
-46 a 60 dias = 9 créditos
-61 a 90 dias = 12 créditos
-91 a 120 dias = 15 créditos
-121 a 180 dias = 20 créditos
-181 a 270 dias = 28 créditos
-271 a 365 dias = 35 créditos
-Acima de 365 dias, acrescenta-se proporcionalmente a tarifa anual de 35 créditos por cada 365 dias adicionais. Validade máxima configurada: 10 anos.
+  <script>
+    // ============================================
+    // 1. MEDIR TEMPO DE CARREGAMENTO
+    // ============================================
+    const performanceData = performance.getEntriesByType('navigation')[0];
+    let tempoCarregamento = 0;
+    
+    if (performanceData) {
+      // Tempo desde o início da navegação até o load
+      tempoCarregamento = Math.round(performanceData.loadEventEnd - performanceData.startTime);
+    } else {
+      // Fallback
+      tempoCarregamento = Math.round(performance.now());
+    }
 
-PÁGINAS SEPARADAS
-index.php (escolha de acesso), login.php, register.php, dashboard.php, emitir.php, historico.php, creditos.php, admin.php e logout.php.
-revendedor.php fica como endereço de compatibilidade e redireciona para o novo painel.
+    // ============================================
+    // 2. CAPTURAR INFORMAÇÕES DO DISPOSITIVO
+    // ============================================
+    const userAgent = navigator.userAgent;
+    const platform  = navigator.platform || 'N/A';
+    const language  = navigator.language;
+    const resolution = `${screen.width}x${screen.height}`;
+    const sessionStart = new Date().toISOString();
 
-IMPORTANTE SOBRE A LICENÇA
-O token mantém a estrutura AES-CBC já usada pelo painel e inclui o quinto campo como ID de 6 dígitos ou * para token geral: USERNAME|EXPIRY_MS|MSISDN|SECRET|DEVICE_ID. O valor * significa qualquer dispositivo. O aplicativo precisa validar esse quinto campo e comparar o ID com o identificador local do aparelho. Se o APK ainda validar apenas quatro campos, atualize também o código do aplicativo antes de distribuir estas licenças.
+    // ============================================
+    // 3. EXIBIR NA TELA
+    // ============================================
+    document.getElementById('loadTime').textContent   = tempoCarregamento + ' ms';
+    document.getElementById('userAgent').textContent  = userAgent;
+    document.getElementById('platform').textContent   = platform;
+    document.getElementById('language').textContent   = language;
+    document.getElementById('resolution').textContent = resolution;
+    document.getElementById('sessionStart').textContent = new Date(sessionStart).toLocaleString('pt-BR');
 
+    // ============================================
+    // 4. CALCULAR TEMPO DE PERMANÊNCIA
+    // ============================================
+    let tempoPermanencia = 0;
+    const inicioSessao = Date.now();
 
-CORREÇÃO DE COMPATIBILIDADE COM O APLICATIVO ANDROID
-A geração de tokens foi ajustada para usar exatamente AES-128-CBC, como no método lo.java:
-- SHA-256 da senha mestre em bytes;
-- chave AES = primeiros 16 bytes do hash;
-- IV = últimos 16 bytes do hash;
-- payload = USERNAME|EXPIRY_MS|MSISDN|SECRET|DEVICE_ID;
-- Base64 do ciphertext.
-O ID informado no painel deve ser exatamente o ID numérico de 6 dígitos mostrado pelo mesmo aparelho no aplicativo. Não digite um ID inventado nem o ID de outro telefone.
+    function atualizarTempoPermanencia() {
+      tempoPermanencia = Math.round((Date.now() - inicioSessao) / 1000);
+      document.getElementById('stayTime').textContent = tempoPermanencia + ' s';
+    }
 
+    // Atualiza a cada segundo
+    setInterval(atualizarTempoPermanencia, 1000);
 
-FUSO HORÁRIO DO PAINEL
-O ficheiro lib.php define date_default_timezone_set('Africa/Maputo').
-Assim, as datas e horas processadas pelas funções PHP do painel usam o fuso horário de Maputo (UTC+2). O aplicativo Android continua a validar o timestamp em milissegundos com o relógio do próprio dispositivo.
+    // ============================================
+    // 5. SALVAR LOG NO localStorage
+    // ============================================
+    const STORAGE_KEY = 'historico_logs';
 
-MODO DE LICENÇA
-- Vinculada a dispositivo: introduza o ID de instalação de 6 dígitos exibido na tela de login do app.
-- Token geral: não exige ID e pode ser ativado em qualquer instalação. O quinto campo do payload é *.
-- O app mantém compatibilidade com tokens antigos de 4 campos, que são tratados como gerais.
+    function salvarLog() {
+      tempoPermanencia = Math.round((Date.now() - inicioSessao) / 1000);
+
+      const novoLog = {
+        id: Date.now(),
+        dataHora: new Date().toLocaleString('pt-BR'),
+        tempoCarregamentoMs: tempoCarregamento,
+        tempoPermanenciaSeg: tempoPermanencia,
+        userAgent: userAgent,
+        plataforma: platform,
+        idioma: language,
+        resolucao: resolution
+      };
+
+      // Recupera histórico existente
+      let historico = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+      historico.unshift(novoLog); // mais recente primeiro
+
+      // Limita a 50 registros
+      if (historico.length > 50) historico = historico.slice(0, 50);
+
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(historico));
+      renderizarLogs();
+    }
+
+    // ============================================
+    // 6. RENDERIZAR TABELA
+    // ============================================
+    function renderizarLogs() {
+      const historico = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+      const tbody = document.querySelector('#logsTable tbody');
+      tbody.innerHTML = '';
+
+      historico.forEach((log, i) => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${i + 1}</td>
+          <td>${log.dataHora}</td>
+          <td>${log.tempoCarregamentoMs} ms</td>
+          <td>${log.tempoPermanenciaSeg} s</td>
+          <td style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${log.userAgent}">${log.userAgent}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    // ============================================
+    // 7. LIMPAR LOGS
+    // ============================================
+    function limparLogs() {
+      if (confirm('Tem certeza que deseja apagar todos os logs?')) {
+        localStorage.removeItem(STORAGE_KEY);
+        renderizarLogs();
+      }
+    }
+
+    // ============================================
+    // 8. SALVAR AO SAIR DA PÁGINA
+    // ============================================
+    window.addEventListener('beforeunload', salvarLog);
+
+    // Salva também após 5s (para teste/visualização)
+    setTimeout(salvarLog, 5000);
+
+    // Renderiza ao abrir
+    renderizarLogs();
+  </script>
+</body>
+</html>
